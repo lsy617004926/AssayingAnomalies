@@ -57,6 +57,7 @@ from .results import (
     _basic_sort_long_short,
     dendrogram_signal_window,
     make_anom_benchmark_results,
+    cached_anom_strat_results,
     make_anom_strat_results,
     make_basic_sorts_results,
     make_close_anom_results,
@@ -1199,10 +1200,7 @@ def _run_test_signal(
             f"Run started at {datetime.now():%Y-%m-%d %H:%M:%S}.\n",
             verbose=verbose,
         )
-        res_anoms = make_anom_strat_results(
-            anoms_frame,
-            returns,
-            mcap,
+        strat_kwargs = dict(
             tcosts=tcosts,
             nyse_flag=nyse_flag,
             time_period=time_period,
@@ -1211,6 +1209,14 @@ def _run_test_signal(
             factors=factors,
             convention=convention,
         )
+        if reads_db and manifest_db is not None:
+            # The anomaly strategies do not depend on the signal: keep them
+            # beside the database for the next signal.
+            res_anoms = cached_anom_strat_results(
+                manifest_db.parent / "protocol_cache", anoms_frame, returns, mcap, **strat_kwargs
+            )
+        else:
+            res_anoms = make_anom_strat_results(anoms_frame, returns, mcap, **strat_kwargs)
         result.res_anoms = res_anoms
         _log_capital_restarts(
             stage_log, "anomaly strategy", res_anoms.metadata, verbose=verbose

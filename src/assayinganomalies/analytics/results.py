@@ -1721,6 +1721,52 @@ def make_anom_strat_results(
     )
 
 
+def cached_anom_strat_results(
+    cache_dir: str | Path,
+    anoms: pd.DataFrame | dict[str, pd.Series] | np.ndarray,
+    returns: pd.Series,
+    mcap: pd.Series,
+    **kwargs: Any,
+) -> AnomStratResults:
+    """:func:`make_anom_strat_results`, kept in ``cache_dir`` for the next signal.
+
+    The anomaly strategies do not depend on the signal under test. The file is
+    named by a hash of every input and of the code, so a change in any of them
+    computes the strategies again. ``n_jobs`` and ``verbose`` change no number
+    and are not part of the name.
+    """
+    from .. import run_manifest
+
+    keyed = {k: v for k, v in kwargs.items() if k not in ("n_jobs", "verbose")}
+    sha = _content_sha256(
+        returns.index, anoms, returns, mcap, keyed,
+        run_manifest.protocol_code_identity(),
+        shared_index=returns.index,
+    )
+    path = Path(cache_dir) / f"anom_strats_{sha[:32]}.pkl"
+    if path.is_file():
+        try:
+            with path.open("rb") as fh:
+                res = pickle.load(fh)
+        except Exception as exc:  # noqa: BLE001 -- a bad file just recomputes
+            LOGGER.warning("Ignoring unreadable anomaly strategies %s (%s)", path, exc)
+        else:
+            n_jobs = kwargs.get("n_jobs", 1)
+            res.metadata["n_jobs"] = 1 if n_jobs is None else max(1, int(n_jobs))
+            LOGGER.info("Reusing anomaly strategies %s", path)
+            return res
+    res = make_anom_strat_results(anoms, returns, mcap, **kwargs)
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tmp.open("wb") as fh:
+            pickle.dump(res, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, path)
+    except Exception as exc:  # noqa: BLE001 -- never fail the run over the cache
+        LOGGER.warning("Could not keep the anomaly strategies (%s)", exc)
+    return res
+
+
 # ---------------------------------------------------------------------------
 # makeFMBRes.m port
 # ---------------------------------------------------------------------------
