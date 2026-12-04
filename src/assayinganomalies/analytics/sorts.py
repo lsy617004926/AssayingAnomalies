@@ -4,6 +4,7 @@ Portfolio sorting utilities (univariate/bivariate sorts).
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -1383,6 +1384,30 @@ def calc_held_ptfs(
     )
 
 
+def _warn_empty_extremes(ind: pd.Series, n_bins: int, name: Any) -> None:
+    """Warn when a formation month leaves the lowest or the highest portfolio empty.
+
+    Many stocks with the same signal value (a 0/1 indicator, a count, a rating)
+    can put a breakpoint on that value, and then no stock falls below the
+    first breakpoint or above the last. The long-short portfolio has no return
+    while one of its legs is empty.
+    """
+    months = ind.index.get_level_values(0)
+    values = ind.to_numpy(dtype="int64")
+    formed = months[values > 0].unique()
+    both = months[values == 1].unique().intersection(months[values == n_bins].unique())
+    n_empty = len(formed) - len(both)
+    if n_empty:
+        warnings.warn(
+            f"signal {name if name is not None else ''}: in {n_empty} of {len(formed)} formation "
+            f"month(s) portfolio 1 or portfolio {n_bins} has no stocks, so the long-short "
+            "portfolio has no return there. This happens when many stocks share a signal "
+            "value (ties); a signal with few distinct values cannot be sorted into "
+            f"{n_bins} portfolios.",
+            stacklevel=3,
+        )
+
+
 def run_univariate_sort(
     returns: pd.Series,
     signal: pd.Series,
@@ -1576,6 +1601,9 @@ def run_univariate_sort(
 
     if int(pd.to_numeric(ind, errors="coerce").max() or 0) <= 0:
         raise ValueError("No data available after filtering/NaN removal.")
+
+    if add_long_short and n_bins_count >= 2:
+        _warn_empty_extremes(ind, n_bins_count, signal.name)
 
     # Trading costs. A per-stock tcost panel (Series indexed by (date, permno))
     # is priced on the legs' trades; a scalar or date-indexed Series is simply
