@@ -396,6 +396,22 @@ def _resolve_test_signal(
         header = list(pd.read_csv(path, nrows=0).columns)
         if signal_info.SignalAcronym in header:
             names = [signal_info.SignalAcronym]
+    if names is None:
+        # No column was named. With one value column there is nothing to
+        # choose; with several, do not test whichever comes first.
+        values = [c for c in pd.read_csv(path, nrows=0).columns if c not in ("permno", "dates")]
+        if len(values) > 1:
+            hint = ""
+            if any(str(c).startswith("Unnamed:") for c in values):
+                hint = (
+                    " A column without a name is usually the row index that pandas "
+                    "writes by default: save the file with df.to_csv(path, index=False)."
+                )
+            raise ValueError(
+                f"{path} has {len(values)} value columns ({', '.join(map(str, values))}) and "
+                "none of them is named as the signal. Give the signal's column with "
+                f"--acronym (signal_info.SignalAcronym), or keep only permno, dates and the signal.{hint}"
+            )
 
     panel, labels = get_anomaly_signals(
         path,
