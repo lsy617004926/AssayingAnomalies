@@ -719,6 +719,40 @@ def _nanols_resid_rms(y: np.ndarray, X: np.ndarray) -> float:
     return float(np.sqrt(np.mean(resid ** 2)))
 
 
+def _monthly_moments(
+    y: np.ndarray, regressors: list[np.ndarray], starts: np.ndarray,
+) -> np.ndarray:
+    """
+    Per group (rows ``starts[g]:starts[g+1]``), the cross-product matrix of
+    ``[1, regressors..., y]`` over the rows where all of them are finite
+    (the rows ``_nanols_resid_rms`` keeps). Shape ``(groups, k + 1, k + 1)``.
+    """
+    mask = np.isfinite(y)
+    for x in regressors:
+        mask &= np.isfinite(x)
+    cols = [mask.astype("float64")]
+    cols += [np.where(mask, v, 0.0) for v in (*regressors, y)]
+    p = len(cols)
+    out = np.empty((len(starts), p, p))
+    for i in range(p):
+        for j in range(i, p):
+            out[:, i, j] = out[:, j, i] = np.add.reduceat(cols[i] * cols[j], starts)
+    return out
+
+
+def _resid_rms_from_moments(m: np.ndarray) -> np.ndarray:
+    """OLS residual RMS (ddof=0) from the moments of ``_monthly_moments``."""
+    k = m.shape[1] - 1
+    n = m[:, 0, 0]
+    xty = m[:, :k, k]
+    beta = (np.linalg.pinv(m[:, :k, :k], hermitian=True) @ xty[:, :, None])[:, :, 0]
+    rss = np.maximum(m[:, k, k] - (beta * xty).sum(axis=1), 0.0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rms = np.sqrt(rss / n)
+    rms[n < k + 1] = np.nan
+    return rms
+
+
 def compute_idiovol(
     daily: pd.DataFrame,
     factors: pd.DataFrame | None = None,
@@ -797,95 +831,55 @@ def compute_idiovol(
         else np.empty(0, dtype="float64")
     )
 
-    # Contiguous permno blocks (data already sorted by permno).
-    change = np.flatnonzero(np.r_[True, permno_arr[1:] != permno_arr[:-1], True])
-    n_blocks = len(change) - 1
+    # One group per stock-month (rows are sorted by permno, date).
+    starts = np.flatnonzero(np.r_[
+        True,
+        (permno_arr[1:] != permno_arr[:-1]) | (ym_int_all[1:] != ym_int_all[:-1]),
+    ])
+    g_permno = permno_arr[starts]
+    g_ym = ym_int_all[starts]
+    counts = np.diff(np.r_[starts, len(permno_arr)])
 
-    out_permno: list[np.ndarray] = []
-    out_ym: list[np.ndarray] = []
-    out_iv: list[np.ndarray] = []
-    out_iv3: list[np.ndarray] = []
-    out_iff: list[np.ndarray] = []
-    out_iff3: list[np.ndarray] = []
+    # MATLAB hor_ind: finite excess return on every trading day in month.
+    n_cal = pd.Series(g_ym).map(cal_days_per_ym).fillna(-1).to_numpy()
+    n_finite = np.add.reduceat(np.isfinite(xret_all).astype(np.int64), starts)
+    complete_month = (n_cal > 0) & (counts == n_cal) & (n_finite == counts)
 
-    for i in range(n_blocks):
-        lo, hi = int(change[i]), int(change[i + 1])
-        permno = int(permno_arr[lo])
-        ym_int = ym_int_all[lo:hi]
-        xret = xret_all[lo:hi]
-        mkt = mkt_all[lo:hi]
-        smb = smb_all[lo:hi] if has_ff3 else None
-        hml = hml_all[lo:hi] if has_ff3 else None
+    # Trailing 3 calendar months: add the stock's previous one or two
+    # stock-months when they are no older than two months back.
+    same1 = np.r_[False, g_permno[1:] == g_permno[:-1]]
+    same2 = np.r_[False, False, g_permno[2:] == g_permno[:-2]]
+    add1 = same1 & (np.r_[0, g_ym[:-1]] >= g_ym - 2)
+    add2 = same2 & (np.r_[0, 0, g_ym[:-2]] >= g_ym - 2)
 
-        # Month start/end indices for O(1) window slices (ym_int sorted within stock).
-        stock_yms, start_idx, counts = np.unique(
-            ym_int, return_index=True, return_counts=True,
-        )
-        end_idx = start_idx + counts
-        n_m = len(stock_yms)
-        first_ym = int(stock_yms[0])
+    def _window_rms(regressors: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+        m1 = _monthly_moments(xret_all, regressors, starts)
+        rms1 = rms3 = np.full(len(starts), np.nan)
+        if want_w1:
+            rms1 = np.where(complete_month, _resid_rms_from_moments(m1), np.nan)
+        if want_w3:
+            m3 = m1.copy()
+            m3[1:] += m1[:-1] * add1[1:, None, None]
+            m3[2:] += m1[:-2] * add2[2:, None, None]
+            rms3 = np.where(complete_month, _resid_rms_from_moments(m3), np.nan)
+        return rms1, rms3
 
-        iv = np.full(n_m, np.nan)
-        iv3 = np.full(n_m, np.nan)
-        iff = np.full(n_m, np.nan)
-        iff3 = np.full(n_m, np.nan)
-
-        for k in range(n_m):
-            me = int(stock_yms[k])
-            s1, e1 = int(start_idx[k]), int(end_idx[k])
-            y1 = xret[s1:e1]
-            # MATLAB hor_ind: finite excess return on every trading day in month.
-            n_cal = int(cal_days_per_ym.get(me, -1))
-            complete_month = (
-                n_cal > 0
-                and (e1 - s1) == n_cal
-                and bool(np.all(np.isfinite(y1)))
-            )
-            if not complete_month:
-                continue
-
-            if want_w1:
-                ones = np.ones(e1 - s1)
-                X_capm = np.column_stack([ones, mkt[s1:e1]])
-                iv[k] = _nanols_resid_rms(y1, X_capm)
-                if has_ff3:
-                    X_ff = np.column_stack([ones, mkt[s1:e1], smb[s1:e1], hml[s1:e1]])
-                    iff[k] = _nanols_resid_rms(y1, X_ff)
-
-            if want_w3:
-                win_start = max(me - 2, first_ym)
-                j0 = int(np.searchsorted(stock_yms, win_start, side="left"))
-                s, e = int(start_idx[j0]), int(end_idx[k])
-                y = xret[s:e]
-                ones = np.ones(e - s)
-                X_capm = np.column_stack([ones, mkt[s:e]])
-                iv3[k] = _nanols_resid_rms(y, X_capm)
-                if has_ff3:
-                    X_ff = np.column_stack([ones, mkt[s:e], smb[s:e], hml[s:e]])
-                    iff3[k] = _nanols_resid_rms(y, X_ff)
-
-        out_permno.append(np.full(n_m, permno, dtype=np.int64))
-        out_ym.append(stock_yms.astype(np.int64, copy=False))
-        out_iv.append(iv)
-        out_iv3.append(iv3)
-        out_iff.append(iff)
-        out_iff3.append(iff3)
-
-        if (i + 1) % 2000 == 0:
-            LOGGER.info("  idiovol progress: %d / %d stocks", i + 1, n_stocks)
-
-    if not out_permno:
-        return pd.DataFrame(columns=empty_cols)
+    iv, iv3 = _window_rms([mkt_all])
+    if has_ff3:
+        iff, iff3 = _window_rms([mkt_all, smb_all, hml_all])
+    else:
+        iff = iff3 = np.full(len(starts), np.nan)
 
     out = pd.DataFrame({
-        "permno": np.concatenate(out_permno),
-        "ym_int": np.concatenate(out_ym),
-        "idiovol": np.concatenate(out_iv),
-        "idiovol_3m": np.concatenate(out_iv3),
-        "idiovol_ff": np.concatenate(out_iff),
-        "idiovol_ff_3m": np.concatenate(out_iff3),
+        "permno": g_permno.astype(np.int64, copy=False),
+        "ym_int": g_ym.astype(np.int64, copy=False),
+        "idiovol": iv,
+        "idiovol_3m": iv3,
+        "idiovol_ff": iff,
+        "idiovol_ff_3m": iff3,
     })
-    out["date"] = _month_ends_from_ym_int(out["ym_int"])
+    month_lut, inverse = np.unique(out["ym_int"].to_numpy(), return_inverse=True)
+    out["date"] = pd.DatetimeIndex(_month_ends_from_ym_int(pd.Series(month_lut)))[inverse]
     out = out.drop(columns=["ym_int"])
     LOGGER.info("Monthly idiovol: %d stock-months", len(out))
     return out

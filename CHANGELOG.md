@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- `aa setup-database`: the monthly idiosyncratic volatilities (`idiovol`,
+  `idiovol_3m`, `idiovol_ff`, `idiovol_ff_3m`) are computed for all
+  stock-months at once from monthly cross-products instead of one regression
+  per stock-month. On CRSP daily 1963-2025 (101 million rows) the step takes
+  minutes instead of about 48. Missing values are unchanged; values differ
+  from 0.9.0 by less than 1.5e-11.
+
 ## [0.9.0]
 
 First release of the Python package. It replaces the MATLAB AssayingAnomalies
