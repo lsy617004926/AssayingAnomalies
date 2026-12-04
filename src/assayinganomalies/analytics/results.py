@@ -191,6 +191,47 @@ def reweighted_sort(
     return out
 
 
+def _with_factor_model(
+    sr: SortResult, factor_model: int, factors: pd.DataFrame | None
+) -> SortResult:
+    """``sr`` with its factor regressions run on another model.
+
+    The portfolios of a sort do not depend on the factor model, so the sort
+    is run once and only the regressions are repeated for each model, as
+    ``run_univariate_sort`` runs them.
+    """
+    from dataclasses import replace
+
+    from .sorts import _matlab_style_sort_outputs, _resolve_factor_model, _run_factor_regs
+
+    pret_all = sr.leg_returns.copy()
+    pret_all["long_short"] = sr.long_short
+    factor_df = _resolve_factor_model(pret_all.index, factor_model, factors=factors)
+    alphas, tstats, loadings, loading_tstats, r2 = _run_factor_regs(
+        sr.leg_returns, sr.long_short, factor_df, robust=False
+    )
+    stats = _matlab_style_sort_outputs(
+        pret_all, factors=factor_df, robust_se=False, input_is_excess=False
+    )
+    return replace(
+        sr,
+        metadata={**sr.metadata, "factor_model": factor_model},
+        xret=stats["xret"],
+        txret=stats["txret"],
+        alpha=stats["alpha"],
+        talpha=stats["talpha"],
+        sharpe=stats["sharpe"],
+        info=stats["info"],
+        resid=stats["resid"],
+        alphas=alphas,
+        tstats=tstats,
+        factor_loadings=loadings,
+        factor_loading_tstats=loading_tstats,
+        r2=r2,
+        r2_adj=stats["r2_adj"],
+    )
+
+
 def make_basic_sorts_results(
     test_signal: pd.Series,
     returns: pd.Series,
@@ -302,81 +343,37 @@ def make_basic_sorts_results(
     ga_outcomes: dict[tuple[str, int], Any] = {}
 
     # -------- 5 sort variants x len(factor_models) factor models --------
-    for f in factor_models:
+    # Each sort is run once; the other factor models reuse its portfolios.
+    common = dict(
+        factors=factors,
+        tcosts=tcosts,
+        print_results=False,
+        plot_results=False,
+        convention=convention,
+    )
+    sort_kwargs = {
         # Row 1: VW, NYSE breakpoints, 5 bins
-        res.basic[("vw_nyse_5", f)] = run_univariate_sort(
-            returns, test_signal, mcap,
-            n_bins=5,
-            breaks="nyse",
-            nyse_flag=nyse_flag,
-            weighting="v",
-            factor_model=f,
-            factors=factors,
-            tcosts=tcosts,
-            print_results=False,
-            plot_results=False,
-            convention=convention,
-        )
-
+        "vw_nyse_5": dict(n_bins=5, breaks="nyse", nyse_flag=nyse_flag, weighting="v"),
         # Row 2: EW, NYSE breakpoints, 5 bins
-        res.basic[("ew_nyse_5", f)] = run_univariate_sort(
-            returns, test_signal, mcap,
-            n_bins=5,
-            breaks="nyse",
-            nyse_flag=nyse_flag,
-            weighting="e",
-            factor_model=f,
-            factors=factors,
-            tcosts=tcosts,
-            print_results=False,
-            plot_results=False,
-            convention=convention,
-        )
-
+        "ew_nyse_5": dict(n_bins=5, breaks="nyse", nyse_flag=nyse_flag, weighting="e"),
         # Row 3: VW, name breakpoints, 5 bins
-        res.basic[("vw_name_5", f)] = run_univariate_sort(
-            returns, test_signal, mcap,
-            n_bins=5,
-            breaks="name",
-            weighting="v",
-            factor_model=f,
-            factors=factors,
-            tcosts=tcosts,
-            print_results=False,
-            plot_results=False,
-            convention=convention,
-        )
-
+        "vw_name_5": dict(n_bins=5, breaks="name", weighting="v"),
         # Row 4: VW, cap (portfolio-mass) breakpoints, 5 bins.
         # MATLAB: makeUnivSortInd(testSignal, 5, 'portfolioMassInd', me)
-        res.basic[("vw_cap_5", f)] = run_univariate_sort(
-            returns, test_signal, mcap,
-            n_bins=5,
-            breaks="cap",
-            portfolio_mass=mcap,
-            weighting="v",
-            factor_model=f,
-            factors=factors,
-            tcosts=tcosts,
-            print_results=False,
-            plot_results=False,
-            convention=convention,
-        )
-
+        "vw_cap_5": dict(n_bins=5, breaks="cap", portfolio_mass=mcap, weighting="v"),
         # Row 5: VW, NYSE breakpoints, 10 bins (deciles)
-        res.basic[("vw_nyse_10", f)] = run_univariate_sort(
-            returns, test_signal, mcap,
-            n_bins=10,
-            breaks="nyse",
-            nyse_flag=nyse_flag,
-            weighting="v",
-            factor_model=f,
-            factors=factors,
-            tcosts=tcosts,
-            print_results=False,
-            plot_results=False,
-            convention=convention,
-        )
+        "vw_nyse_10": dict(n_bins=10, breaks="nyse", nyse_flag=nyse_flag, weighting="v"),
+    }
+    first_sorts: dict[str, SortResult] = {}
+    for f in factor_models:
+        for label, kw in sort_kwargs.items():
+            if label not in first_sorts:
+                first_sorts[label] = run_univariate_sort(
+                    returns, test_signal, mcap, factor_model=f, **kw, **common
+                )
+                res.basic[(label, f)] = first_sorts[label]
+            else:
+                res.basic[(label, f)] = _with_factor_model(first_sorts[label], f, factors)
 
         # Generalized alpha (Novy-Marx / Velikov 2016): MATLAB
         #   anomRet = pret(s:e, end); anomTcosts = tcostsTS(s:e);
