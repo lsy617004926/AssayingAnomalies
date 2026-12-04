@@ -338,6 +338,27 @@ def _coerce_series(obj: pd.Series | pd.DataFrame, name: str) -> pd.Series:
     raise TypeError(f"{name} must be Series or DataFrame")
 
 
+def _on_month_ends(s: pd.Series) -> pd.Series:
+    """Date an in-memory signal on calendar month ends, as the library panel is.
+
+    A signal dated on the last trading day (2020-02-28 for February 2020, say)
+    would otherwise lose every month whose last trading day is not the last
+    calendar day when it is aligned to the panel.
+    """
+    dates = s.index.get_level_values(0)
+    if not isinstance(dates, pd.DatetimeIndex) or dates.is_month_end.all():
+        return s
+    moved = pd.MultiIndex.from_arrays(
+        [dates + pd.offsets.MonthEnd(0), s.index.get_level_values(1)], names=s.index.names
+    )
+    if moved.has_duplicates:
+        raise ValueError(
+            "test signal has more than one date in a month for the same permno; "
+            "pass one value per stock-month"
+        )
+    return s.set_axis(moved)
+
+
 def _resolve_test_signal(
     signal: pd.Series | pd.DataFrame | str | Path | None,
     signal_info: SignalInfo,
@@ -350,7 +371,7 @@ def _resolve_test_signal(
         if not isinstance(s.index, pd.MultiIndex):
             raise ValueError("test signal Series must be MultiIndex (date, permno)")
         s.index = s.index.set_names(["date", "permno"])
-        return s.astype(float)
+        return _on_month_ends(s.astype(float))
 
     if isinstance(signal, pd.DataFrame):
         if signal_column is not None and signal_column in signal.columns:
@@ -366,6 +387,7 @@ def _resolve_test_signal(
             )
         if isinstance(s.index, pd.MultiIndex):
             s.index = s.index.set_names(["date", "permno"])
+            return _on_month_ends(s.astype(float))
         return s.astype(float)
 
     # path or null → fileLink

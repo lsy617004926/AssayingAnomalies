@@ -9,6 +9,7 @@ MATLAB equivalents:
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -200,6 +201,23 @@ def yyyymm_to_month_end(yyyymm: int | float | str) -> pd.Timestamp:
     return pd.Timestamp(year=y, month=m, day=1) + pd.offsets.MonthEnd(0)
 
 
+def _check_yyyymm(col: pd.Series, path: Path) -> None:
+    """Stop with the file, the row and the value if a date is not a YYYYMM month."""
+    num = pd.to_numeric(col, errors="coerce")
+    ok = (num % 1 == 0) & num.between(100001, 999912) & (num % 100).between(1, 12)
+    if ok.all():
+        return
+    bad = np.flatnonzero(~ok.to_numpy())
+    value = col.iloc[bad[0]]
+    shown = "blank" if pd.isna(value) else repr(value) if isinstance(value, str) else str(value)
+    raise ValueError(
+        f"{path}: {bad.size} of {len(col)} row(s) have a date that is not a YYYYMM month "
+        f"(first: line {bad[0] + 2}, {shown}). "
+        "Dates must be integers such as 202001: convert dates such as 2020-01-31 or "
+        "20200131 to YYYYMM first."
+    )
+
+
 def month_end_to_yyyymm(ts: pd.Timestamp | Any) -> int:
     """Month-end (or any) Timestamp → YYYYMM int."""
     t = pd.Timestamp(ts)
@@ -271,6 +289,7 @@ def get_anomaly_signals(
 
     # Dates → month-end
     if dates_format == "yyyymm":
+        _check_yyyymm(raw[dcol], path)
         dates = raw[dcol].map(yyyymm_to_month_end)
     else:
         dates = pd.to_datetime(raw[dcol], format=dates_format, errors="coerce")
@@ -284,10 +303,26 @@ def get_anomaly_signals(
 
     # Keep last observation on duplicate (permno, date) for a signal
     raw = raw.sort_values(["_date", "_permno"])
+    dup = raw.duplicated(subset=["_date", "_permno"], keep="last")
+    if dup.any():
+        first = raw.loc[dup].iloc[0]
+        warnings.warn(
+            f"{path}: {int(dup.sum())} row(s) repeat a (permno, month) that has a later row; "
+            f"only the last row of each is used (first: permno {first['_permno']}, "
+            f"{month_end_to_yyyymm(first['_date'])}).",
+            stacklevel=2,
+        )
     raw = raw.drop_duplicates(subset=["_date", "_permno"], keep="last")
 
     pieces: list[pd.Series] = []
     for lab in labels:
+        not_a_number = pd.to_numeric(raw[lab], errors="coerce").isna() & raw[lab].notna()
+        if not_a_number.any():
+            warnings.warn(
+                f"{path}: {int(not_a_number.sum())} value(s) of {lab} are not numbers and are "
+                f"treated as missing (first: {raw.loc[not_a_number, lab].iloc[0]!r}).",
+                stacklevel=2,
+            )
         s = pd.Series(
             pd.to_numeric(raw[lab], errors="coerce").to_numpy(dtype=float),
             index=pd.MultiIndex.from_arrays(
