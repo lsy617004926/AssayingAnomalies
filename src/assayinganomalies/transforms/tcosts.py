@@ -73,6 +73,10 @@ def _cs_spread(
     return s
 
 
+#: Rows the Corwin-Schultz formula is evaluated on at a time.
+_CS_BLOCK_ROWS = 1 << 20
+
+
 def compute_corwin_schultz(daily: pd.DataFrame, min_days: int = 12) -> pd.DataFrame:
     """
     Corwin-Schultz (2012) high-low spread estimator.
@@ -92,55 +96,64 @@ def compute_corwin_schultz(daily: pd.DataFrame, min_days: int = 12) -> pd.DataFr
     pd.DataFrame
         Monthly: permno, date (month-end), hl (effective spread estimate).
     """
-    df = daily[["permno", "date", "prc", "askhi", "bidlo"]].copy()
-    if "cfacpr" in daily.columns:
-        df["cfacpr"] = daily["cfacpr"]
-    else:
-        df["cfacpr"] = 1.0
+    # Plain arrays in (stock, date) order. The steps and their order are those
+    # of the pandas version this replaces; only the bookkeeping differs (a lag
+    # is the row above within the stock, a stock-month is a run of rows).
+    df = daily[["permno", "date"]]
+    permno = df["permno"].to_numpy()
+    dates = df["date"].to_numpy()
+    cols = {name: _float_col(daily, name) for name in ("prc", "askhi", "bidlo")}
+    cols["cfacpr"] = (
+        _float_col(daily, "cfacpr") if "cfacpr" in daily.columns
+        else np.ones(len(daily), dtype="float64")
+    )
+    if not _sorted_by_stock_and_date(permno, dates):
+        order = (
+            df.reset_index(drop=True).sort_values(["permno", "date"]).index.to_numpy()
+        )
+        permno, dates = permno[order], dates[order]
+        cols = {name: col[order] for name, col in cols.items()}
+    n = permno.size
+    first = np.ones(n, dtype=bool)
+    first[1:] = permno[1:] != permno[:-1]
 
-    df = df.sort_values(["permno", "date"]).reset_index(drop=True)
+    def lag(x: np.ndarray) -> np.ndarray:
+        out = np.empty(n, dtype="float64")
+        out[1:] = x[:-1]
+        out[first] = np.nan
+        return out
 
     # Use absolute price; set hi/lo to NaN when prc < 0 (non-trading days)
-    neg_prc = df["prc"] < 0
-    df.loc[neg_prc, "askhi"] = np.nan
-    df.loc[neg_prc, "bidlo"] = np.nan
-    df["prc"] = df["prc"].abs()
-
-    hi = df["askhi"].copy()
-    lo = df["bidlo"].copy()
-
-    # Split-adjusted lagged close: lclose = lag(prc) * cfacpr / lag(cfacpr)
-    df["prc_lag"] = df.groupby("permno")["prc"].shift(1)
-    df["cfacpr_lag"] = df.groupby("permno")["cfacpr"].shift(1)
-    lclose = df["prc_lag"] * df["cfacpr"] / df["cfacpr_lag"]
-
-    # Overnight price change adjustment (Section II.A, p.726)
-    pchg = pd.Series(0.0, index=df.index)
-    up = df["bidlo"] > lclose
-    down = df["askhi"] < lclose
-    pchg[up] = df.loc[up, "bidlo"] - lclose[up]
-    pchg[down] = df.loc[down, "askhi"] - lclose[down]
-    lo = lo - pchg
-    hi = hi - pchg
-
-    # Split-adjusted lagged hi/lo
-    lhi = df.groupby("permno")["askhi"].shift(1) * df["cfacpr"] / df["cfacpr_lag"]
-    llo = df.groupby("permno")["bidlo"].shift(1) * df["cfacpr"] / df["cfacpr_lag"]
-    # Apply same overnight adj to lagged (actually MATLAB lags after adj, let me re-read)
-    # MATLAB: adjusts hi/lo first, then lags. Let me fix:
-    # Actually in MATLAB, hi and lo are adjusted, THEN lagged. So:
-    df["hi_adj"] = hi
-    df["lo_adj"] = lo
-    lhi = df.groupby("permno")["hi_adj"].shift(1) * df["cfacpr"] / df["cfacpr_lag"]
-    llo = df.groupby("permno")["lo_adj"].shift(1) * df["cfacpr"] / df["cfacpr_lag"]
-
-    hi_np = hi.to_numpy(dtype="float64")
-    lo_np = lo.to_numpy(dtype="float64")
-    lhi_np = lhi.to_numpy(dtype="float64")
-    llo_np = llo.to_numpy(dtype="float64")
-
     with np.errstate(invalid="ignore", divide="ignore"):
-        s = _cs_spread(hi_np, lo_np, lhi_np, llo_np)
+        neg_prc = cols["prc"] < 0
+        askhi = np.where(neg_prc, np.nan, cols["askhi"])
+        bidlo = np.where(neg_prc, np.nan, cols["bidlo"])
+        prc = np.abs(cols["prc"])
+        cfacpr = cols["cfacpr"]
+        cfacpr_lag = lag(cfacpr)
+
+        # Split-adjusted lagged close: lclose = lag(prc) * cfacpr / lag(cfacpr)
+        lclose = lag(prc) * cfacpr / cfacpr_lag
+
+        # Overnight price change adjustment (Section II.A, p.726)
+        pchg = np.zeros(n, dtype="float64")
+        up = bidlo > lclose
+        down = askhi < lclose
+        pchg[up] = bidlo[up] - lclose[up]
+        pchg[down] = askhi[down] - lclose[down]
+        lo_np = bidlo - pchg
+        hi_np = askhi - pchg
+
+        # MATLAB adjusts hi/lo first, then lags them (split-adjusted).
+        lhi_np = lag(hi_np) * cfacpr / cfacpr_lag
+        llo_np = lag(lo_np) * cfacpr / cfacpr_lag
+
+        # In blocks: the formula makes a dozen temporaries the size of its
+        # input, which at a hundred million rows is most of its run time.
+        s = np.empty(n, dtype="float64")
+        for a in range(0, n, _CS_BLOCK_ROWS):
+            b = min(a + _CS_BLOCK_ROWS, n)
+            s[a:b] = _cs_spread(hi_np[a:b], lo_np[a:b], lhi_np[a:b], llo_np[a:b])
         s_finite = np.isfinite(s)
 
         # MATLAB's log of a negative ratio (e.g. a bad tick where the
@@ -151,8 +164,7 @@ def compute_corwin_schultz(daily: pd.DataFrame, min_days: int = 12) -> pd.DataFr
         # keeping real(s) with the complex finiteness mask is exact.
         neg_ratio = ((hi_np / lo_np) < 0) | ((lhi_np / llo_np) < 0)
     if neg_ratio.any():
-        bad_permnos = set(df.loc[neg_ratio, "permno"].unique())
-        rows = df["permno"].isin(bad_permnos).to_numpy()
+        rows = np.isin(permno, np.unique(permno[neg_ratio]))
         with np.errstate(invalid="ignore", divide="ignore"):
             s_c = _cs_spread(
                 hi_np[rows].astype(np.complex128),
@@ -163,22 +175,38 @@ def compute_corwin_schultz(daily: pd.DataFrame, min_days: int = 12) -> pd.DataFr
         s[rows] = s_c.real
         s_finite[rows] = np.isfinite(s_c)
 
-    # Monthly averages with min_days threshold
-    df["s"] = np.where(s_finite, s, np.nan)
-    df["ym"] = df["date"].dt.to_period("M")
-    df["s_valid"] = s_finite
-
-    # Count valid days per permno-month
-    counts = df.groupby(["permno", "ym"])["s_valid"].sum()
-    means = df.groupby(["permno", "ym"])["s"].mean()
-
-    monthly = pd.DataFrame({"hl": means, "n_days": counts}).reset_index()
-    monthly.loc[monthly["n_days"] < min_days, "hl"] = np.nan
-
-    # Convert period to month-end
-    monthly["date"] = monthly["ym"].dt.to_timestamp(how="end").dt.normalize()
-    monthly["date"] = monthly["date"] + pd.offsets.MonthEnd(0)
-    monthly = monthly[["permno", "date", "hl"]].copy()
+    # Monthly averages with min_days threshold. A row without a date belongs
+    # to no month (a groupby drops it).
+    dated = ~np.isnat(dates)
+    if not dated.all():
+        permno, dates, s, s_finite = permno[dated], dates[dated], s[dated], s_finite[dated]
+    if permno.size == 0:
+        monthly = pd.DataFrame(
+            {"permno": permno, "date": pd.to_datetime(dates), "hl": np.empty(0)}
+        )
+    else:
+        month = dates.astype("datetime64[M]")
+        new_group = np.ones(permno.size, dtype=bool)
+        new_group[1:] = (permno[1:] != permno[:-1]) | (month[1:] != month[:-1])
+        starts = np.flatnonzero(new_group)
+        # pandas' own grouped mean, so the sums are taken as before.
+        means = (
+            pd.Series(np.where(s_finite, s, np.nan))
+            .groupby(np.cumsum(new_group) - 1, sort=False)
+            .mean()
+            .to_numpy()
+        )
+        n_days = np.add.reduceat(s_finite.astype(np.int64), starts)
+        means[n_days < min_days] = np.nan
+        ym = pd.PeriodIndex(dates[starts], freq="M")
+        monthly = pd.DataFrame(
+            {
+                "permno": permno[starts],
+                # Convert period to month-end
+                "date": ym.to_timestamp(how="end").normalize() + pd.offsets.MonthEnd(0),
+                "hl": means,
+            }
+        )
 
     LOGGER.info(
         "Corwin-Schultz: %d monthly obs, %.1f%% non-NaN",
@@ -456,6 +484,33 @@ def compute_abdi_ranaldi(daily: pd.DataFrame, min_days: int = 12) -> pd.DataFram
 # Kyle-Obizhaeva volume-over-volatility
 # ---------------------------------------------------------------------------
 
+def _group_std_ddof1(
+    values: np.ndarray, group: np.ndarray, position: np.ndarray, n_groups: int
+) -> np.ndarray:
+    """Sample standard deviation of ``values`` within each group.
+
+    The same numbers, to the last digit, as ``Series.std(ddof=1)`` called on
+    each group, without one Python call per group: groups of equal length are
+    laid out as the rows of one matrix and pandas takes the row-wise standard
+    deviation, which sums each row in the order it sums a Series.
+    ``position`` is each value's place within its group.
+    """
+    size = np.bincount(group, minlength=n_groups)
+    row_size = size[group]
+    local = np.empty(n_groups, dtype=np.intp)
+    out = np.full(n_groups, np.nan)
+    for n in np.unique(size):
+        if n == 0:
+            continue
+        members = np.flatnonzero(size == n)
+        local[members] = np.arange(members.size)
+        rows = row_size == n
+        block = np.empty((members.size, n), dtype="float64")
+        block[local[group[rows]], position[rows]] = values[rows]
+        out[members] = pd.DataFrame(block).std(axis=1, ddof=1).to_numpy()
+    return out
+
+
 def compute_kyle_obizhaeva(
     daily: pd.DataFrame,
     cpi: pd.Series | None = None,
@@ -495,8 +550,13 @@ def compute_kyle_obizhaeva(
     agg = g.agg(
         n_vol=("pos_vol", "sum"),
         n_ret=("nz_ret", "sum"),
-        ret_std=(ret_col, lambda s: s.std(ddof=1)),
         vol_mean=("dvol", "mean"),
+    )
+    agg["ret_std"] = _group_std_ddof1(
+        df[ret_col].to_numpy(dtype="float64"),
+        g.ngroup().to_numpy(),
+        g.cumcount().to_numpy(),
+        len(agg),
     )
 
     # CPIAUCNS / CPIAUCNS(2000-01) — MATLAB makeKyleObizhaeva.m:75-76
