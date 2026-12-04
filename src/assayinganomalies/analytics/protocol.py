@@ -1412,6 +1412,13 @@ def _run_test_signal(
                 verbose=verbose,
                 n_jobs=n_jobs,
                 checkpoint_dir=comb_ckpt,
+                # Baseline forecasts do not depend on the signal: keep them
+                # beside the database for the next signal.
+                baseline_cache_dir=(
+                    manifest_db.parent / "protocol_cache"
+                    if reads_db and manifest_db is not None
+                    else None
+                ),
                 signal_window=n_roll,
                 # A checkpoint in the output directory is used only if it
                 # belongs to this signal, database, window and code.

@@ -3280,6 +3280,39 @@ def _comb_checkpoint_identity(
     return ident
 
 
+def _content_sha256(*parts: Any, shared_index: pd.Index | None = None) -> str:
+    """Hash of the values in ``parts`` (pandas objects, dicts of them, scalars).
+
+    A pandas object whose index equals ``shared_index`` is hashed by its
+    values only; ``shared_index`` itself should then be one of the parts.
+    """
+    import hashlib
+
+    h = hashlib.sha256()
+
+    def add(x: Any) -> None:
+        if isinstance(x, dict):
+            for k, v in x.items():
+                h.update(repr(k).encode("utf-8"))
+                add(v)
+        elif isinstance(x, np.ndarray):
+            h.update(repr((x.dtype.str, x.shape)).encode("utf-8"))
+            add(pd.DataFrame(x.reshape(len(x), -1)) if x.ndim else x.item())
+        elif isinstance(x, (pd.Series, pd.DataFrame)):
+            same = shared_index is not None and x.index.equals(shared_index)
+            if isinstance(x, pd.DataFrame):
+                h.update(repr(list(x.columns)).encode("utf-8"))
+            h.update(pd.util.hash_pandas_object(x, index=not same).to_numpy().tobytes())
+        elif isinstance(x, pd.Index):
+            h.update(pd.util.hash_pandas_object(x).to_numpy().tobytes())
+        else:
+            h.update(repr(x).encode("utf-8"))
+
+    for part in parts:
+        add(part)
+        h.update(b"|")
+    return h.hexdigest()
+
 
 def _nan_eret_like(returns: pd.Series) -> pd.Series:
     """Return an all-NaN ``eret`` series aligned to the input returns panel.
@@ -3318,6 +3351,7 @@ def make_comb_strats(
     lasso_random_state: int = 0,
     signal_window: int = 120,
     checkpoint_identity: dict[str, Any] | None = None,
+    baseline_cache_dir: str | Path | None = None,
 ) -> CombStratsResults:
     """Build the six forecast-return combination strategies of Novy-Marx/Velikov (2026).
 
@@ -3431,6 +3465,16 @@ def make_comb_strats(
         of the installed package's files are always this call's. Used only
         with ``checkpoint_dir``.
 
+    baseline_cache_dir : path-like, optional
+        Directory in which each method's baseline forecast (the one without
+        the test signal) is kept, so that a later call with another signal
+        reads it instead of computing it again. The file name carries a hash
+        of everything the baseline is computed from (the filled anomalies,
+        returns, risk-free rate, ``keep_roll_anoms``, the method's other
+        arguments, for LASSO its settings, and the package's code), so a baseline
+        is reused only for identical inputs. A method whose ``*_fn`` was
+        passed by the caller is never cached. ``None`` (default): no cache.
+
     Returns
     -------
     CombStratsResults
@@ -3476,6 +3520,21 @@ def make_comb_strats(
     ckpt_dir = Path(checkpoint_dir) if checkpoint_dir is not None else None
     if ckpt_dir is not None:
         ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    # Methods whose helper the caller passed: their baseline is never cached,
+    # because the cache cannot tell one such helper from another.
+    custom_fns = {
+        key
+        for key, given_fn in (
+            ("avg_rank", avg_rank_fn),
+            ("weighted_avg_rank", weighted_avg_rank_fn),
+            ("fama_macbeth", fmb_fn),
+            ("pls", pls_fn),
+            ("ipca", ipca_fn),
+            ("lasso", lasso_fn),
+        )
+        if given_fn is not None
+    }
 
     t_block = time.perf_counter()
     if verbose:
@@ -3609,6 +3668,23 @@ def make_comb_strats(
             anom_names=base_labels,
         )
 
+    # ---- What a cached baseline forecast belongs to --------------
+    base_cache_dir = Path(baseline_cache_dir) if baseline_cache_dir is not None else None
+    base_inputs_sha: str | None = None
+    if base_cache_dir is not None:
+        from .. import run_manifest
+
+        base_cache_dir.mkdir(parents=True, exist_ok=True)
+        base_inputs_sha = _content_sha256(
+            returns.index,
+            returns,
+            base_dict,
+            rf,
+            keep_roll_anoms,
+            run_manifest.protocol_code_identity(),
+            shared_index=returns.index,
+        )
+
     # ---- When each method uses the test signal -------------------
     if int(signal_window) < 1:
         raise ValueError("signal_window must be >= 1")
@@ -3727,12 +3803,55 @@ def make_comb_strats(
                 )
             return _nan_eret_like(returns), exc
 
+    def _baseline_leg(key: str, kwargs: dict, fn) -> tuple[pd.Series, Exception | None]:
+        """The baseline forecast: read from the cache if it is there, else run and keep."""
+        if base_inputs_sha is None or key in custom_fns:
+            return _run_leg(key, "baseline", kwargs, fn)
+        # The method's arguments that `base_inputs_sha` does not cover yet.
+        covered = (base_dict, returns, rf, keep_roll_anoms)
+        own = {k: v for k, v in kwargs.items() if not any(v is c for c in covered)}
+        if key == "lasso":
+            own["lasso"] = (lasso_cv_mode, lasso_random_state)
+        sha = _content_sha256(key, base_inputs_sha, own)
+        path = base_cache_dir / f"comb_baseline_{key}_{sha[:32]}.pkl"
+        if path.is_file():
+            try:
+                with path.open("rb") as fh:
+                    saved = pickle.load(fh)
+                eret, skipped = saved["eret"], saved["ipca_skipped"]
+            except Exception as exc:  # noqa: BLE001 -- a bad file just recomputes
+                LOGGER.warning(
+                    "Combination method `%s`: ignoring unreadable baseline %s (%s)",
+                    key, path, exc,
+                )
+            else:
+                if skipped is not None:
+                    ipca_skipped["baseline"] = list(skipped)
+                LOGGER.info("Combination method `%s`: reusing baseline %s", key, path)
+                return eret, None
+        eret, exc = _run_leg(key, "baseline", kwargs, fn)
+        if exc is None:
+            tmp = path.with_suffix(f".{os.getpid()}.tmp")
+            try:
+                with tmp.open("wb") as fh:
+                    pickle.dump(
+                        {"eret": eret, "ipca_skipped": ipca_skipped.get("baseline")},
+                        fh,
+                        protocol=pickle.HIGHEST_PROTOCOL,
+                    )
+                os.replace(tmp, path)
+            except Exception as save_exc:  # noqa: BLE001 -- never fail the run over the cache
+                LOGGER.warning(
+                    "Combination method `%s`: could not keep the baseline (%s)", key, save_exc
+                )
+        return eret, exc
+
     def _run_one(key: str, base_kwargs: dict, enh_kwargs: dict, fn) -> CombStratResult:
         # Each field is assigned exactly once, from its own attempt. MATLAB's
         # weighted-average `catch` assigns `.eret_enh` twice and never `.eret`
         # (`makeCombStrats.m:99-100`), and running both panels under one
         # try/catch means a failure on either discards the other's result.
-        eret, base_exc = _run_leg(key, "baseline", base_kwargs, fn)
+        eret, base_exc = _baseline_leg(key, base_kwargs, fn)
         eret_enh, enh_exc = _run_leg(key, "enhanced", enh_kwargs, fn)
         exc = base_exc or enh_exc
         if exc is None:
