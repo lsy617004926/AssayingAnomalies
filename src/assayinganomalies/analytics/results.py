@@ -834,7 +834,17 @@ def spawn_context():
     Workers therefore inherit nothing: every pool must ship its state through a
     picklable ``initializer``/``initargs`` pair (see :func:`_init_pool_worker`),
     and every worker callable must be importable at module top level.
+
+    On Linux numpy asks the kernel for transparent huge pages for its large
+    arrays. With many workers allocating and freeing such arrays at once the
+    kernel spends its time compacting memory to supply them: a LASSO month
+    took 406 s with 62 workers against 20 s alone, 199 s of it system time at
+    32 workers. ``NUMPY_MADVISE_HUGEPAGE=0`` switches the request off; numpy
+    reads it at import, and spawned workers inherit the environment, so it is
+    set here unless the user has set it. It changes no arithmetic and has no
+    effect on Windows or macOS.
     """
+    os.environ.setdefault("NUMPY_MADVISE_HUGEPAGE", "0")
     return get_context("spawn")
 
 
@@ -4090,7 +4100,13 @@ _LASSO_PRECOMPUTE: bool = True
 # calendar month lands in one fold, and the missing-value imputation is refitted
 # inside each training fold rather than once over the whole window. It changes
 # the estimator, so it is never the default; see :func:`make_lasso_res`.
-_LASSO_CV_MODES: tuple[str, ...] = ("shuffled", "month_grouped")
+#
+# ``shuffled_gram`` is ``shuffled`` computed another way: same folds, same
+# penalty grid, same solver settings, but every fit runs on cross-product
+# matrices instead of the stacked rows. Coefficients agree with ``shuffled`` to
+# many digits, not all, and a month whose two best penalties have nearly the
+# same cross-validation error can pick the other one. Never the default.
+_LASSO_CV_MODES: tuple[str, ...] = ("shuffled", "month_grouped", "shuffled_gram")
 _LASSO_N_FOLDS: int = 5
 
 # sklearn's own LassoCV path defaults. Reproduced here because `month_grouped`
@@ -4176,6 +4192,90 @@ def _lasso_coef_shuffled(
     )
     model.fit(X, y)
     return model.coef_
+
+
+def _lasso_coef_shuffled_gram(
+    X: np.ndarray, y: np.ndarray, random_state: int
+) -> np.ndarray:
+    """:func:`_lasso_coef_shuffled` from cross-product matrices.
+
+    A LASSO fit depends on the rows only through ``X'X``, ``X'y`` and ``y'y``.
+    Those are summed once per fold; a training set's are the total less its
+    held-out fold's. Each path is then solved on a small matrix ``R`` with
+    ``R'R = X'X`` (at most ``n_features + 1`` rows), which gives the solver the
+    same problem, stopping rule included, as the full rows would. The held-out
+    errors are computed on the rows themselves, as ``LassoCV`` does.
+    """
+    from sklearn.linear_model import lasso_path
+    from sklearn.model_selection import KFold
+
+    n, k = X.shape
+    # Shift by the window's means first, so that the centring below subtracts
+    # small numbers; a LASSO with an intercept does not depend on the shift.
+    mu = X.mean(axis=0)
+    ybar = float(y.mean())
+
+    folds = []
+    A = np.zeros((k, k))
+    b = np.zeros(k)
+    s = np.zeros(k)
+    t = q = 0.0
+    cv = KFold(n_splits=_LASSO_N_FOLDS, shuffle=True, random_state=random_state)
+    for _, test in cv.split(X):
+        Xf = np.take(X, np.sort(test), axis=0)
+        Xf -= mu
+        yf = y[np.sort(test)] - ybar
+        mom = (Xf.T @ Xf, Xf.T @ yf, Xf.sum(axis=0), float(yf.sum()), float(yf @ yf))
+        folds.append((Xf, yf, mom))
+        A += mom[0]
+        b += mom[1]
+        s += mom[2]
+        t += mom[3]
+        q += mom[4]
+
+    def centred(A_, b_, s_, t_, q_, n_):
+        mx, my = s_ / n_, t_ / n_
+        return A_ - n_ * np.outer(mx, mx), b_ - n_ * mx * my, q_ - n_ * my * my, mx, my
+
+    def path(gram: np.ndarray, xy: np.ndarray, yy: float, n_obs: int, alphas: np.ndarray):
+        w, v = np.linalg.eigh(gram)
+        keep = w > max(w[-1], 0.0) * k * np.finfo(float).eps
+        if not keep.any():
+            return np.zeros((k, alphas.size))
+        root = np.sqrt(w[keep])
+        z = (v[:, keep].T @ xy) / root
+        # One more row carries the part of y the columns do not span, so that
+        # y'y -- which scales the solver's tolerance -- is the full rows'.
+        rows = np.vstack([root[:, None] * v[:, keep].T, np.zeros((1, k))])
+        target = np.append(z, np.sqrt(max(yy - float(z @ z), 0.0)))
+        _, coefs, _ = lasso_path(
+            np.asfortranarray(rows), target, alphas=alphas * (n_obs / target.size)
+        )
+        return coefs
+
+    gram, xy, yy, _, _ = centred(A, b, s, t, q, n)
+    # sklearn's grid: from the smallest penalty that zeroes every coefficient
+    # down to `_LASSO_EPS` times it.
+    alpha_max = float(np.abs(xy).max()) / n
+    if alpha_max <= np.finfo(np.float64).resolution:
+        alphas = np.full(_LASSO_N_ALPHAS, np.finfo(np.float64).resolution)
+    else:
+        alphas = np.geomspace(alpha_max, alpha_max * _LASSO_EPS, num=_LASSO_N_ALPHAS)
+
+    mse = np.zeros((len(folds), alphas.size))
+    for f, (Xf, yf, mom) in enumerate(folds):
+        n_tr = n - len(yf)
+        g_tr, xy_tr, yy_tr, mx, my = centred(
+            A - mom[0], b - mom[1], s - mom[2], t - mom[3], q - mom[4], n_tr
+        )
+        coefs = path(g_tr, xy_tr, yy_tr, n_tr, alphas)
+        resid = Xf @ coefs
+        resid += my - mx @ coefs
+        resid -= yf[:, None]
+        mse[f] = (resid**2).mean(axis=0)
+
+    best = alphas[int(np.argmin(mse.mean(axis=0)))]
+    return path(gram, xy, yy, n, np.array([best]))[:, 0]
 
 
 def _lasso_coef_month_grouped(
@@ -4287,35 +4387,54 @@ def _lasso_fit_month(
     y = np.asarray(y_train[lo:hi], dtype=float)
     X = np.asarray(x_train[lo:hi], dtype=float)
 
-    col_ok = []
-    for j in range(n_anoms):
-        col = X[:, j]
-        finite = col[np.isfinite(col)]
-        if finite.size > 0 and np.nansum(np.abs(finite)) != 0:
-            col_ok.append(j)
-    if not col_ok:
-        return i, None, None
-    col_ok_arr = np.asarray(col_ok, dtype=np.intp)
+    # The protocol's filled signals have no missing values, so the usual window
+    # needs no imputation: it is copied once, as the C-ordered matrix LassoCV
+    # is given below, instead of once per step. `col_means` is then only a
+    # fallback for the forecast month and is computed there if it is needed.
+    no_holes = bool(np.isfinite(X).all())
+    if no_holes:
+        col_ok_arr = np.flatnonzero((X != 0).any(axis=0))
+        if col_ok_arr.size == 0:
+            return i, None, None
+        if col_ok_arr.size == n_anoms:
+            X_use = np.array(X, dtype=float, order="C")
+        else:
+            X_use = np.ascontiguousarray(np.take(X, col_ok_arr, axis=1))
+        X_raw = X_use
+        col_means = None
+        row_ok = np.isfinite(y)
+    else:
+        col_ok = []
+        for j in range(n_anoms):
+            col = X[:, j]
+            finite = col[np.isfinite(col)]
+            if finite.size > 0 and np.nansum(np.abs(finite)) != 0:
+                col_ok.append(j)
+        if not col_ok:
+            return i, None, None
+        col_ok_arr = np.asarray(col_ok, dtype=np.intp)
 
-    X_raw = X[:, col_ok_arr]
-    # Window-level mean imputation. `col_means` is fitted on the whole training
-    # window, which is inside the training cutoff and so timing-safe, but it is
-    # *not* inside a CV fold -- see the `month_grouped` branch below.
-    col_means = np.nanmean(X_raw, axis=0)
-    X_use = X_raw
-    inds = np.where(~np.isfinite(X_use))
-    if inds[0].size:
-        X_use = X_use.copy()
-        X_use[inds] = np.take(col_means, inds[1])
-    row_ok = np.isfinite(y) & np.isfinite(X_use).all(axis=1)
+        X_raw = X[:, col_ok_arr]
+        # Window-level mean imputation. `col_means` is fitted on the whole training
+        # window, which is inside the training cutoff and so timing-safe, but it is
+        # *not* inside a CV fold -- see the `month_grouped` branch below.
+        col_means = np.nanmean(X_raw, axis=0)
+        X_use = X_raw
+        inds = np.where(~np.isfinite(X_use))
+        if inds[0].size:
+            X_use = X_use.copy()
+            X_use[inds] = np.take(col_means, inds[1])
+        row_ok = np.isfinite(y) & np.isfinite(X_use).all(axis=1)
     if row_ok.sum() < 10:
         return i, None, None
     y_fit = y[row_ok]
-    X_fit = X_use[row_ok]
+    X_fit = X_use if no_holes and bool(row_ok.all()) else X_use[row_ok]
 
     try:
         if cv_mode == "shuffled":
             coef = _lasso_coef_shuffled(X_fit, y_fit, random_state)
+        elif cv_mode == "shuffled_gram":
+            coef = _lasso_coef_shuffled_gram(X_fit, y_fit, random_state)
         elif cv_mode == "month_grouped":
             if train_month is None:
                 raise ValueError("month_grouped folds need `train_month`")
@@ -4348,6 +4467,8 @@ def _lasso_fit_month(
         X_now_use = X_now_use.copy()
         means_pred = np.nanmean(X_now_use, axis=0)
         bad = ~np.isfinite(means_pred)
+        if col_means is None and bad.any():
+            col_means = np.nanmean(X[:, col_ok_arr], axis=0)
         means_pred = np.where(bad, col_means, means_pred)
         X_now_use[inds] = np.take(means_pred, inds[1])
     return i, beta_row, X_now_use @ coef
