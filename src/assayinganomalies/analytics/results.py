@@ -1818,14 +1818,18 @@ def _winsorize_xs_1pct(x: pd.DataFrame, pct: float = _FMB_WINSOR_PCT) -> pd.Data
         return x
     from .sorts import _matlab_prctile
 
-    out = x.astype(float).copy()
-    for col in out.columns:
-        s = out[col]
-        if s.notna().sum() == 0:
+    # Plain arrays: a pandas ``clip`` per column costs milliseconds of
+    # overhead, which was most of the Fama-MacBeth combination's run time.
+    vals = np.array(x.to_numpy(dtype=float), order="F")
+    for j in range(vals.shape[1]):
+        v = vals[:, j]
+        if np.isnan(v).all():
             continue
-        lo, hi = _matlab_prctile(s.to_numpy(dtype=float), [pct, 100.0 - pct])
-        out[col] = s.clip(lower=lo, upper=hi)
-    return out
+        lo, hi = _matlab_prctile(v, [pct, 100.0 - pct])
+        below, above = v < lo, v > hi
+        v[below] = lo
+        v[above] = hi
+    return pd.DataFrame(vals, index=x.index, columns=x.columns)
 
 
 def _drop_highly_correlated(x: pd.DataFrame, threshold: float) -> list[str]:
@@ -1850,10 +1854,24 @@ def _drop_highly_correlated(x: pd.DataFrame, threshold: float) -> list[str]:
     # drop columns that are constant in the complete-case sample — corrcoef
     # on them is NaN in MATLAB (any(NaN>0.9)==false) so they should be kept.
     # We handle by filling pairwise correlations involving such columns with 0.
-    corr = x_cc.corr().abs()
+    # Correlations by one matrix product. They can differ from pandas' in the
+    # last digits, so pandas' are used whenever that could change which
+    # columns are flagged: a correlation next to the threshold, a column that
+    # is constant or nearly so, or a non-finite value.
+    a = x_cc.to_numpy(dtype=float)
+    corr = None
+    if np.isfinite(a).all():
+        dev = a - a.mean(axis=0)
+        ss = np.einsum("ij,ij->j", dev, dev)
+        if (ss > len(a) * (1e-8 * np.abs(a).max(axis=0)) ** 2).all():
+            fast = np.abs(dev.T @ dev / np.sqrt(np.outer(ss, ss)))
+            if not (np.abs(fast - threshold) < 1e-8).any():
+                corr = fast
+    if corr is None:
+        corr = x_cc.corr().abs().to_numpy()
     # Keep only strictly lower triangle (MATLAB `tril` includes the diagonal
     # but the next line zeros it out — equivalent to strictly lower).
-    lower = np.tril(corr.to_numpy(), k=-1)
+    lower = np.tril(corr, k=-1)
     lower = np.nan_to_num(lower, nan=0.0)
     # MATLAB `any(... > 0.90)` operates column-wise. A column k is flagged if
     # *any* row of the lower triangle in that column exceeds the threshold —
@@ -2039,8 +2057,7 @@ def make_fmb_res(
         bhat, _, _, _ = np.linalg.lstsq(X_mat[ok], y_vec[ok], rcond=None)
         # Slopes (excluding intercept) mapped back to the anomaly columns.
         slopes = bhat[1:]
-        for a, b in zip(anoms_to_use, slopes):
-            betas.loc[d, a] = b
+        betas.loc[d, anoms_to_use] = slopes
 
         # ---- Fitted values once we have a full rolling window -------------
         if i >= roll_window:
