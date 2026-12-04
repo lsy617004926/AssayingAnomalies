@@ -281,7 +281,7 @@ _REPORT_TITLE_LINES = (
 def print_title_page(results: Any, fid: TextIO | None = None) -> str:
     info = _signal_info(results)
     text = _text(results)
-    author_names = str(info.get("Authors") or "").split(" and ")
+    author_names = _tex_escape(str(info.get("Authors") or "")).split(" and ")
     author_text = r"\author{\vspace{\baselineskip}{" + author_names[0].strip() + "}"
     for a in author_names[1:]:
         author_text += r"\and {" + a.strip() + "}"
@@ -306,13 +306,13 @@ def print_title_page(results: Any, fid: TextIO | None = None) -> str:
     n_close = int(_get(text, "nCloseAnoms", 0))
     n_close_char = num_to_words(n_close)
     close_anoms = _tex_escape(str(_get(text, "closeAnoms", "")))  # names may hold & or %
-    signal_char = str(_get(text, "signalChar", info.get("SignalAcronym", "SIGNAL")))
+    signal_char = _tex_escape(str(_get(text, "signalChar", info.get("SignalAcronym", "SIGNAL"))))
     sharpe = str(_get(text, "sharpeChar", ""))
     net_sharpe = str(_get(text, "netSharpeChar", ""))
 
     abstract = (
-        f"This report studies the asset pricing implications of {info.get('SignalName', '')} "
-        f"({info.get('SignalAcronym', '')}), and its robustness in predicting returns in the "
+        f"This report studies the asset pricing implications of {_tex_escape(str(info.get('SignalName', '')))} "
+        f"({_tex_escape(str(info.get('SignalAcronym', '')))}), and its robustness in predicting returns in the "
         "cross-section of equities "
         "using the protocol proposed by \\citet{Novy-MarxVelikov2026}. "
         f"A value-weighted long/short trading strategy based on {signal_char} "
@@ -347,7 +347,7 @@ def print_title_page(results: Any, fid: TextIO | None = None) -> str:
 
     out = (
         f"\\title{{{title_line}"
-        f"{info.get('SignalName', '')}}}\n"
+        f"{_tex_escape(str(info.get('SignalName', '')))}}}\n"
         f"{author_text}"
         "\\date{\\today}\n"
         "\\begin{document}\n\n"
@@ -379,7 +379,7 @@ def print_intro_section(results: Any, fid: TextIO | None = None) -> str:
         "\\clearpage\n\n"
         "\\section{Introduction}\n"
         f"The following automatically generated report tests the asset pricing implications of "
-        f"{info.get('SignalName', '')} ({info.get('SignalAcronym', '')}), and its robustness in "
+        f"{_tex_escape(str(info.get('SignalName', '')))} ({_tex_escape(str(info.get('SignalAcronym', '')))}), and its robustness in "
         "predicting returns in the cross-section of equities. "
         "It is produced using the methodology of \\citet{Novy-MarxVelikov2026}, from input data "
         "consisting of firm-month observations for the proposed predictor.\\footnote{It used "
@@ -399,7 +399,7 @@ def print_intro_section(results: Any, fid: TextIO | None = None) -> str:
 # ---------------------------------------------------------------------------
 def print_signal_description_section(results: Any, fid: TextIO | None = None) -> str:
     text = _text(results)
-    signal_char = str(_get(text, "signalChar", "SIGNAL"))
+    signal_char = _tex_escape(str(_get(text, "signalChar", "SIGNAL")))
     tp = np.asarray(_get(text, "timePeriod"), dtype=int).ravel()
     y_a = _arr(results, "Fig_Cov", "PanelA", "y")
     y_b = _arr(results, "Fig_Cov", "PanelB", "y")
@@ -459,7 +459,7 @@ def print_signal_description_section(results: Any, fid: TextIO | None = None) ->
 
 def print_return_prediction_section(results: Any, fid: TextIO | None = None) -> str:
     text = _text(results)
-    signal_char = str(_get(text, "signalChar", "SIGNAL"))
+    signal_char = _tex_escape(str(_get(text, "signalChar", "SIGNAL")))
     sharpe_char = str(_get(text, "sharpeChar", ""))
     tcosts_type = str(_get(text, "tcostsType", "full"))
     # The first mention of trading costs defines the estimator.
@@ -779,7 +779,7 @@ def _ibbots_window_sentence(results: Any, signal_char: str, *, caption: bool = F
 def print_other_anomalies_section(results: Any, fid: TextIO | None = None) -> str:
     text = _text(results)
     n_anoms = str(_get(text, "nAnoms", ""))
-    signal_char = str(_get(text, "signalChar", "SIGNAL"))
+    signal_char = _tex_escape(str(_get(text, "signalChar", "SIGNAL")))
     sharpe_char = str(_get(text, "sharpeChar", ""))
     net_sharpe_char = str(_get(text, "netSharpeChar", ""))
 
@@ -925,7 +925,7 @@ def print_other_anomalies_section(results: Any, fid: TextIO | None = None) -> st
 def print_close_anoms_section(results: Any, fid: TextIO | None = None) -> str:
     text = _text(results)
     n_anoms = str(_get(text, "nAnoms", ""))
-    signal_char = str(_get(text, "signalChar", "SIGNAL"))
+    signal_char = _tex_escape(str(_get(text, "signalChar", "SIGNAL")))
     n_close = int(_get(text, "nCloseAnoms", 0))
     n_close_char = num_to_words(n_close)
     close_labels = [_tex_escape(str(s)) for s in (_get(text, "closeAnomLabels", []) or [])]
@@ -1079,7 +1079,7 @@ def _comb_window_words(window: int) -> str:
 def print_comb_strats_section(results: Any, fid: TextIO | None = None) -> str:
     text = _text(results)
     n_anoms = str(_get(text, "nAnoms", ""))
-    signal_char = str(_get(text, "signalChar", "SIGNAL"))
+    signal_char = _tex_escape(str(_get(text, "signalChar", "SIGNAL")))
     comb = _get(results, "Fig_CombStrat") or {}
     ttl = list(_get(comb, "ttl", []) or [])
     expl = list(_get(comb, "explanation", []) or [])
@@ -1152,6 +1152,11 @@ def print_comb_strats_section(results: Any, fid: TextIO | None = None) -> str:
 # ---------------------------------------------------------------------------
 # Figure includes (PDF emission via ``emit_all_figures`` in ``print_tex_file``)
 # ---------------------------------------------------------------------------
+def _fig_stem(results: Any) -> str:
+    """What the figure files' names start with: the acronym as the report text has it, not escaped."""
+    return str(_get(_text(results), "signalChar", "SIGNAL"))
+
+
 def _fig_includegraphics(
     signal_char: str,
     stem_suffix: str,
@@ -1165,13 +1170,13 @@ def _fig_includegraphics(
 
 
 def print_signal_description_figure(results: Any, fid: TextIO | None = None) -> str:
-    sc = str(_get(_text(results), "signalChar", "SIGNAL"))
+    sc = _tex_escape(str(_get(_text(results), "signalChar", "SIGNAL")))
     out = (
         "\\newpage\n\\clearpage\n\n"
         "\\begin{figure}[!htbp]\n"
         "\\begin{center}\n"
         f"\\hspace{{-4mm}} \\includegraphics[width=1.015\\textwidth,keepaspectratio]"
-        f"{{{sc}_figureSignalDescription}}\n"
+        f"{{{_fig_stem(results)}_figureSignalDescription}}\n"
         "\\end{center}\n"
         f"\\caption{{Time series of {sc} percentiles and coverage. \\\\\n"
         f"This figure plots descriptive statistics for {sc}. "
@@ -1189,13 +1194,13 @@ def print_signal_description_figure(results: Any, fid: TextIO | None = None) -> 
 
 def print_sharpe_dist_figure(results: Any, fid: TextIO | None = None) -> str:
     text = _text(results)
-    sc = str(_get(text, "signalChar", "SIGNAL"))
+    sc = _tex_escape(str(_get(text, "signalChar", "SIGNAL")))
     n = str(_get(text, "nAnoms", ""))
     sp = _signal_period(text, "sortPeriod", "returnPeriod")
     sp_start, sp_end = str(int(sp[0])), str(int(sp[-1]))
     out = (
         "\\begin{figure}[!htbp]\n\\begin{center}\n"
-        + _fig_includegraphics(sc, "figureSharpeDist")
+        + _fig_includegraphics(_fig_stem(results), "figureSharpeDist")
         + "\\end{center}\n"
         "\\caption{Distribution of Sharpe ratios. \\\\\n"
         f"This figure plots a histogram of Sharpe ratios for {n} anomalies, and compares "
@@ -1214,11 +1219,11 @@ def print_sharpe_dist_figure(results: Any, fid: TextIO | None = None) -> str:
 
 def print_ibbots_plots_figure(results: Any, fid: TextIO | None = None) -> str:
     text = _text(results)
-    sc = str(_get(text, "signalChar", "SIGNAL"))
+    sc = _tex_escape(str(_get(text, "signalChar", "SIGNAL")))
     n = str(_get(text, "nAnoms", ""))
     out = (
         "\\begin{figure}[!htbp]\n\\begin{center}\n"
-        + _fig_includegraphics(sc, "figureIbbots")
+        + _fig_includegraphics(_fig_stem(results), "figureIbbots")
         + "\\end{center}\n"
         "\\caption{Dollar invested. \\\\\n"
         f"This figure plots the growth of \\$1 invested in {n} anomaly trading strategies "
@@ -1238,13 +1243,13 @@ def print_ibbots_plots_figure(results: Any, fid: TextIO | None = None) -> str:
 
 def print_alpha_prctl_figure(results: Any, fid: TextIO | None = None) -> str:
     text = _text(results)
-    sc = str(_get(text, "signalChar", "SIGNAL"))
+    sc = _tex_escape(str(_get(text, "signalChar", "SIGNAL")))
     n = str(_get(text, "nAnoms", ""))
     out = (
         "\\begin{landscape}\n"
         "\\begin{figure}[!htbp]\n\\begin{center}\n"
         f"\\hspace{{-4mm}} \\includegraphics[width=\\linewidth,keepaspectratio]"
-        f"{{{sc}_figureAlphaPrctl}}\n"
+        f"{{{_fig_stem(results)}_figureAlphaPrctl}}\n"
         "\\end{center}\n"
         "\\caption{Gross and generalized net alpha percentiles of anomalies relative to "
         "factor models \\\\\n"
@@ -1272,12 +1277,12 @@ def print_alpha_prctl_figure(results: Any, fid: TextIO | None = None) -> str:
 
 def print_correl_figure(results: Any, fid: TextIO | None = None) -> str:
     text = _text(results)
-    sc = str(_get(text, "signalChar", "SIGNAL"))
+    sc = _tex_escape(str(_get(text, "signalChar", "SIGNAL")))
     n = str(_get(text, "nAnoms", ""))
     out = (
         "\\begin{figure}[!htbp]\n\\begin{center}\n"
         f"\\hspace{{-4mm}} \\includegraphics[height=0.85\\textheight,keepaspectratio]"
-        f"{{{sc}_figureCorrel}}\n"
+        f"{{{_fig_stem(results)}_figureCorrel}}\n"
         "\\end{center}\n"
         "\\caption{Distribution of correlations. \\\\\n"
         f"This figure plots a name histogram of correlations of {n} anomaly signals with "
@@ -1331,11 +1336,11 @@ def _dendrogram_caption_series(results: Any, signal_char: str) -> str:
 
 
 def print_dendrogram_figure(results: Any, fid: TextIO | None = None) -> str:
-    sc = str(_get(_text(results), "signalChar", "SIGNAL"))
+    sc = _tex_escape(str(_get(_text(results), "signalChar", "SIGNAL")))
     out = (
         "\\begin{landscape}\n"
         "\\begin{figure}[!htbp]\n\\begin{center}\n"
-        + _fig_includegraphics(sc, "figureDendrogram")
+        + _fig_includegraphics(_fig_stem(results), "figureDendrogram")
         + "\\end{center}\n"
         "\\caption{Agglomerative hierarchical cluster plot\\\\\n"
         "This figure plots an agglomerative hierarchical cluster plot of the monthly "
@@ -1353,12 +1358,12 @@ def print_dendrogram_figure(results: Any, fid: TextIO | None = None) -> str:
 
 def print_cond_strats_figure(results: Any, fid: TextIO | None = None) -> str:
     text = _text(results)
-    sc = str(_get(text, "signalChar", "SIGNAL"))
+    sc = _tex_escape(str(_get(text, "signalChar", "SIGNAL")))
     n = str(_get(text, "nAnoms", ""))
     # MATLAB hardcodes 157 once at the end of the long caption — use nAnoms for both
     out = (
         "\\begin{figure}[!htbp]\n\\begin{center}\n"
-        + _fig_includegraphics(sc, "figureCondStrats")
+        + _fig_includegraphics(_fig_stem(results), "figureCondStrats")
         + "\\end{center}\n"
         "\\caption{Distribution of t-stats on conditioning strategies\\\\\n"
         f"\\small{{This figure plots histograms of t-statistics for predictability tests of "
@@ -1390,7 +1395,7 @@ def print_cond_strats_figure(results: Any, fid: TextIO | None = None) -> str:
 
 def print_comb_strats_figure(results: Any, fid: TextIO | None = None) -> str:
     text = _text(results)
-    sc = str(_get(text, "signalChar", "SIGNAL"))
+    sc = _tex_escape(str(_get(text, "signalChar", "SIGNAL")))
     n = str(_get(text, "nAnoms", ""))
     comb = _get(results, "Fig_CombStrat") or {}
     ttl = list(_get(comb, "ttl", []) or [])
@@ -1415,7 +1420,7 @@ def print_comb_strats_figure(results: Any, fid: TextIO | None = None) -> str:
     caption += "See Section~\\ref{sec:combStrat} for details on the combination methods. "
     out = (
         "\\begin{figure}[!htbp]\n\\begin{center}\n"
-        + _fig_includegraphics(sc, "figureCombStrats")
+        + _fig_includegraphics(_fig_stem(results), "figureCombStrats")
         + "\\end{center}\n"
         "\\caption{Combination strategy performance\\\\\n"
         f"{caption}"
@@ -1557,7 +1562,7 @@ def print_tex_file(
         Absolute path to the written ``.tex`` file.
     """
     text = _text(results)
-    sc = signal_acronym or str(_get(text, "signalChar", "SIGNAL"))
+    sc = signal_acronym or _fig_stem(results)
     if out_dir is None:
         out_dir = scratch_dir() / "tex"
     out_dir = Path(out_dir)
@@ -1566,7 +1571,9 @@ def print_tex_file(
     LOGGER.info("Writing assay TeX to %s", tex_path)
 
     if emit_figures:
-        written = emit_all_figures(results, out_dir, signal_char=sc)
+        # Under the name the includegraphics lines ask for, whatever the case
+        # of the acronym the .tex file is named after.
+        written = emit_all_figures(results, out_dir, signal_char=_fig_stem(results))
         LOGGER.info("Figure PDFs written: %s", sorted(written.keys()))
 
     with tex_path.open("w", encoding="utf-8", newline="\n") as fid:
