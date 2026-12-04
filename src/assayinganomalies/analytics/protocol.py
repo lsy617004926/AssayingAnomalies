@@ -1147,6 +1147,7 @@ def _run_test_signal(
             time_period,
             mcap_thresh=mcap_thresh,
             n_roll=n_roll,
+            n_jobs=n_jobs,
         )
         kept_names = [nm for nm, flag in keep.items() if bool(flag)]
         if not kept_names:
