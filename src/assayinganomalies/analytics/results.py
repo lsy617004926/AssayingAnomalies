@@ -834,7 +834,17 @@ def spawn_context():
     Workers therefore inherit nothing: every pool must ship its state through a
     picklable ``initializer``/``initargs`` pair (see :func:`_init_pool_worker`),
     and every worker callable must be importable at module top level.
+
+    On Linux numpy asks the kernel for transparent huge pages for its large
+    arrays. With many workers allocating and freeing such arrays at once the
+    kernel spends its time compacting memory to supply them: a LASSO month
+    took 406 s with 62 workers against 20 s alone, 199 s of it system time at
+    32 workers. ``NUMPY_MADVISE_HUGEPAGE=0`` switches the request off; numpy
+    reads it at import, and spawned workers inherit the environment, so it is
+    set here unless the user has set it. It changes no arithmetic and has no
+    effect on Windows or macOS.
     """
+    os.environ.setdefault("NUMPY_MADVISE_HUGEPAGE", "0")
     return get_context("spawn")
 
 
@@ -4287,31 +4297,48 @@ def _lasso_fit_month(
     y = np.asarray(y_train[lo:hi], dtype=float)
     X = np.asarray(x_train[lo:hi], dtype=float)
 
-    col_ok = []
-    for j in range(n_anoms):
-        col = X[:, j]
-        finite = col[np.isfinite(col)]
-        if finite.size > 0 and np.nansum(np.abs(finite)) != 0:
-            col_ok.append(j)
-    if not col_ok:
-        return i, None, None
-    col_ok_arr = np.asarray(col_ok, dtype=np.intp)
+    # The protocol's filled signals have no missing values, so the usual window
+    # needs no imputation: it is copied once, as the C-ordered matrix LassoCV
+    # is given below, instead of once per step. `col_means` is then only a
+    # fallback for the forecast month and is computed there if it is needed.
+    no_holes = bool(np.isfinite(X).all())
+    if no_holes:
+        col_ok_arr = np.flatnonzero((X != 0).any(axis=0))
+        if col_ok_arr.size == 0:
+            return i, None, None
+        if col_ok_arr.size == n_anoms:
+            X_use = np.array(X, dtype=float, order="C")
+        else:
+            X_use = np.ascontiguousarray(np.take(X, col_ok_arr, axis=1))
+        X_raw = X_use
+        col_means = None
+        row_ok = np.isfinite(y)
+    else:
+        col_ok = []
+        for j in range(n_anoms):
+            col = X[:, j]
+            finite = col[np.isfinite(col)]
+            if finite.size > 0 and np.nansum(np.abs(finite)) != 0:
+                col_ok.append(j)
+        if not col_ok:
+            return i, None, None
+        col_ok_arr = np.asarray(col_ok, dtype=np.intp)
 
-    X_raw = X[:, col_ok_arr]
-    # Window-level mean imputation. `col_means` is fitted on the whole training
-    # window, which is inside the training cutoff and so timing-safe, but it is
-    # *not* inside a CV fold -- see the `month_grouped` branch below.
-    col_means = np.nanmean(X_raw, axis=0)
-    X_use = X_raw
-    inds = np.where(~np.isfinite(X_use))
-    if inds[0].size:
-        X_use = X_use.copy()
-        X_use[inds] = np.take(col_means, inds[1])
-    row_ok = np.isfinite(y) & np.isfinite(X_use).all(axis=1)
+        X_raw = X[:, col_ok_arr]
+        # Window-level mean imputation. `col_means` is fitted on the whole training
+        # window, which is inside the training cutoff and so timing-safe, but it is
+        # *not* inside a CV fold -- see the `month_grouped` branch below.
+        col_means = np.nanmean(X_raw, axis=0)
+        X_use = X_raw
+        inds = np.where(~np.isfinite(X_use))
+        if inds[0].size:
+            X_use = X_use.copy()
+            X_use[inds] = np.take(col_means, inds[1])
+        row_ok = np.isfinite(y) & np.isfinite(X_use).all(axis=1)
     if row_ok.sum() < 10:
         return i, None, None
     y_fit = y[row_ok]
-    X_fit = X_use[row_ok]
+    X_fit = X_use if no_holes and bool(row_ok.all()) else X_use[row_ok]
 
     try:
         if cv_mode == "shuffled":
@@ -4348,6 +4375,8 @@ def _lasso_fit_month(
         X_now_use = X_now_use.copy()
         means_pred = np.nanmean(X_now_use, axis=0)
         bad = ~np.isfinite(means_pred)
+        if col_means is None and bad.any():
+            col_means = np.nanmean(X[:, col_ok_arr], axis=0)
         means_pred = np.where(bad, col_means, means_pred)
         X_now_use[inds] = np.take(means_pred, inds[1])
     return i, beta_row, X_now_use @ coef
